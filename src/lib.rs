@@ -12,14 +12,82 @@ mod tests;
 
 const BEGIN: &[u8] = b"# BEGIN BLITZADBLOCK";
 const END: &[u8] = b"# END BLITZADBLOCK";
+/// Inside the section, before the date of the list it was written from.
+const VERSION: &str = "# List: ";
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// The hosts to block, from `domains.txt`.
-pub fn domains() -> impl Iterator<Item = &'static str> {
-    include_str!("../domains.txt")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+/// The hosts to block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct List {
+    /// The date it was updated, as `YYYY-MM-DD`, so later dates sort higher.
+    pub version: String,
+    pub hosts: Vec<String>,
+}
+
+impl List {
+    /// The list this program was built with.
+    pub fn embedded() -> Self {
+        Self::parse(include_str!("../domains.txt")).expect("domains.txt is valid")
+    }
+
+    /// Reads the format of `domains.txt`. A download can be damaged or wrong, so
+    /// one bad line rejects all of it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let version = text
+            .lines()
+            .find_map(|line| line.strip_prefix("# Updated: "))?;
+        let hosts: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        let unique = hosts.iter().collect::<HashSet<_>>().len() == hosts.len();
+        let valid = is_date(version.trim())
+            && (1..=5000).contains(&hosts.len())
+            && unique
+            && hosts.iter().all(|host| is_blockable(host));
+        valid.then(|| Self {
+            version: version.trim().to_owned(),
+            hosts,
+        })
+    }
+}
+
+fn is_date(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// A plain host name that does not belong to Blitz itself.
+fn is_blockable(host: &str) -> bool {
+    let label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let own = ["blitz.gg", "blitzapp.gg", "iesdev.com"];
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(label)
+        && !own.iter().any(|own| {
+            host.strip_suffix(own)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+}
+
+/// What our part of the hosts file holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Section {
+    /// Empty in a section written before lists had dates.
+    pub version: String,
+    pub hosts: HashSet<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -28,8 +96,9 @@ pub enum State {
     On {
         count: usize,
     },
-    /// The section was written by another version with a different list.
+    /// The list has changes the section does not.
     Outdated {
+        count: usize,
         missing: usize,
         extra: usize,
     },
@@ -40,6 +109,7 @@ pub enum Error {
     /// The begin and end markers do not pair up, so it is unclear what to remove.
     Damaged,
     Utf16,
+    Download,
     Io(io::Error),
 }
 
@@ -59,6 +129,9 @@ impl fmt::Display for Error {
             Self::Utf16 => f.write_str(
                 "The hosts file is saved as UTF-16. Save it as UTF-8 or ANSI, then try again.",
             ),
+            Self::Download => f.write_str(
+                "The new blocklist could not be downloaded. Check your connection, then try again.",
+            ),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -67,13 +140,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Works on bytes, so text in any codepage outside the section is left untouched.
-/// Returns the file without our section, and the hosts the section listed.
-fn split(file: &[u8]) -> Result<(Vec<u8>, Option<HashSet<String>>), Error> {
+/// Returns the file without our section, and the section.
+fn split(file: &[u8]) -> Result<(Vec<u8>, Option<Section>), Error> {
     if file.starts_with(&[0xFF, 0xFE]) || file.starts_with(&[0xFE, 0xFF]) {
         return Err(Error::Utf16);
     }
     let mut rest = Vec::with_capacity(file.len());
-    let mut listed = None;
+    let mut section: Option<Section> = None;
     let mut inside = false;
     for line in file.split_inclusive(|&byte| byte == b'\n') {
         let text = line.strip_prefix(UTF8_BOM).unwrap_or(line).trim_ascii();
@@ -82,7 +155,7 @@ fn split(file: &[u8]) -> Result<(Vec<u8>, Option<HashSet<String>>), Error> {
                 return Err(Error::Damaged);
             }
             inside = true;
-            listed.get_or_insert_with(HashSet::new);
+            section.get_or_insert_default();
             // Keep a BOM that shares the line with the marker.
             rest.extend_from_slice(
                 &line[..line.len() - line.strip_prefix(UTF8_BOM).unwrap_or(line).len()],
@@ -94,8 +167,12 @@ fn split(file: &[u8]) -> Result<(Vec<u8>, Option<HashSet<String>>), Error> {
             inside = false;
         } else if inside {
             let text = String::from_utf8_lossy(text);
-            if let (Some(hosts), Some(host)) = (&mut listed, text.strip_prefix("0.0.0.0 ")) {
-                hosts.insert(host.trim().to_owned());
+            if let Some(section) = &mut section {
+                if let Some(host) = text.strip_prefix("0.0.0.0 ") {
+                    section.hosts.insert(host.trim().to_owned());
+                } else if let Some(version) = text.strip_prefix(VERSION) {
+                    section.version = version.trim().to_owned();
+                }
             }
         } else {
             rest.extend_from_slice(line);
@@ -104,10 +181,10 @@ fn split(file: &[u8]) -> Result<(Vec<u8>, Option<HashSet<String>>), Error> {
     if inside {
         return Err(Error::Damaged);
     }
-    Ok((rest, listed))
+    Ok((rest, section))
 }
 
-fn with_section(mut file: Vec<u8>) -> Vec<u8> {
+fn with_section(mut file: Vec<u8>, list: &List) -> Vec<u8> {
     let crlf = file.is_empty() || file.windows(2).any(|pair| pair == b"\r\n");
     let eol: &[u8] = if crlf { b"\r\n" } else { b"\n" };
     if !file.is_empty() && !file.ends_with(b"\n") {
@@ -120,7 +197,8 @@ fn with_section(mut file: Vec<u8>) -> Vec<u8> {
         file.extend_from_slice(eol);
     };
     push(&[BEGIN]);
-    for host in domains() {
+    push(&[VERSION.as_bytes(), list.version.as_bytes()]);
+    for host in &list.hosts {
         push(&[b"0.0.0.0 ", host.as_bytes()]);
     }
     push(&[END]);
@@ -135,43 +213,51 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// The hosts our section blocks right now, or `None` without a section.
-pub fn blocked(path: &Path) -> Result<Option<HashSet<String>>, Error> {
+/// Our section of the hosts file, or `None` without one.
+pub fn section(path: &Path) -> Result<Option<Section>, Error> {
     Ok(split(&read(path)?)?.1)
 }
 
-pub fn state(path: &Path) -> Result<State, Error> {
-    Ok(State::of(blocked(path)?.as_ref()))
-}
-
 impl State {
-    /// Compares what `blocked` returned with the current list.
-    pub fn of(blocked: Option<&HashSet<String>>) -> Self {
-        let Some(blocked) = blocked else {
+    pub fn of(section: Option<&Section>, list: &List) -> Self {
+        let Some(section) = section else {
             return Self::Off;
         };
-        let missing = domains().filter(|&host| !blocked.contains(host)).count();
-        let extra = blocked.len() + missing - domains().count();
-        if missing == 0 && extra == 0 {
-            Self::On {
-                count: blocked.len(),
-            }
+        let count = section.hosts.len();
+        let missing = list
+            .hosts
+            .iter()
+            .filter(|&host| !section.hosts.contains(host))
+            .count();
+        let extra = count + missing - list.hosts.len();
+        // Offline, the embedded list can be older than what was downloaded before.
+        if section.version > list.version || missing == 0 && extra == 0 {
+            Self::On { count }
         } else {
-            Self::Outdated { missing, extra }
+            Self::Outdated {
+                count,
+                missing,
+                extra,
+            }
         }
     }
 }
 
-/// Adds or refreshes the section (`on`), or removes it.
-pub fn apply(path: &Path, on: bool) -> Result<(), Error> {
+/// Writes the section from `list`, or removes it without one.
+pub fn apply(path: &Path, list: Option<&List>) -> Result<(), Error> {
     let before = read(path)?;
-    let (rest, listed) = split(&before)?;
-    let after = if on { with_section(rest) } else { rest };
+    let (rest, section) = split(&before)?;
+    let after = match (list, &section) {
+        // Never go back to an older list.
+        (Some(list), Some(section)) if section.version > list.version => return Ok(()),
+        (Some(list), _) => with_section(rest, list),
+        (None, _) => rest,
+    };
     if after == before {
         return Ok(());
     }
     // Only a file without our section is worth keeping as the backup.
-    if on && listed.is_none() && path.exists() {
+    if list.is_some() && section.is_none() && path.exists() {
         fs::copy(path, sibling(path, ".blitzadblock.bak"))?;
     }
     let new = sibling(path, ".blitzadblock.new");

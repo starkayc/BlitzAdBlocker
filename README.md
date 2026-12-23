@@ -22,7 +22,7 @@ Click **More info**, then **Run anyway**. It shows up because the app isn't sign
 Open the app and flip the switch off.
 
 **Ads came back?**
-Download the newest version, open it and click **Update blocklist**.
+Open the app. If there's a new blocklist, an **Update** button shows up. Click it, then restart Blitz.
 
 **Does it change Blitz?**
 No. It only adds a list of ad sites to your Windows hosts file, so they can't load. "Get Premium" banners stay, because those are part of Blitz.
@@ -34,6 +34,8 @@ The block covers your whole PC. Flip the switch off to check if that's the cause
 <summary><b>Nerd stuff</b></summary>
 
 **Terminal:** `blitz-adblocker enable`, `disable` or `status`
+
+**Internet:** when it opens, the app downloads the newest blocklist from this GitHub repo. It sends nothing about you.
 
 **Backup:** your old hosts file is saved next to it as `hosts.blitzadblock.bak`
 

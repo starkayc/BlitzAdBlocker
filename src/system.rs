@@ -9,7 +9,7 @@ use std::{
     ptr::null_mut,
 };
 
-use blitz_adblocker::Error;
+use blitz_adblocker::{Error, List};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND},
     Graphics::Dwm::{
@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     },
     System::{
         Console::{ATTACH_PARENT_PROCESS, AttachConsole},
-        Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject},
     },
     UI::{
         Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
@@ -27,31 +27,61 @@ use windows_sys::Win32::{
     },
 };
 
-pub fn hosts_path() -> PathBuf {
+/// Exit code of the administrator copy when it cannot get the list.
+pub const DOWNLOAD_FAILED: i32 = -2;
+
+fn windows_dir() -> PathBuf {
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    Path::new(&windows).join(r"System32\drivers\etc\hosts")
+    windows.into()
 }
 
-/// Changes the block, asking for administrator rights only if they are needed.
-/// Blocks until the UAC prompt is answered.
-pub fn apply(hosts: &Path, on: bool) -> Result<(), Error> {
-    match apply_here(hosts, on) {
+pub fn hosts_path() -> PathBuf {
+    windows_dir().join(r"System32\drivers\etc\hosts")
+}
+
+const LIST_URL: &str =
+    "https://raw.githubusercontent.com/starkayc/BlitzAdBlocker/master/domains.txt";
+
+/// Downloads the current list with the curl that ships with Windows.
+pub fn download_list() -> Result<List, Error> {
+    let url = LIST_URL.to_owned();
+    #[cfg(debug_assertions)] // for trying out list changes before they are pushed
+    let url = std::env::var("BLITZ_LIST_URL").unwrap_or(url);
+    let output = Command::new(windows_dir().join(r"System32\curl.exe"))
+        .args(["--disable", "--fail", "--silent", "--max-time", "10"])
+        .args(["--max-filesize", "1000000", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    let list = str::from_utf8(&output.stdout).ok().and_then(List::parse);
+    list.filter(|_| output.status.success())
+        .ok_or(Error::Download)
+}
+
+/// Writes the block from `list`, or removes it without one. Asks for administrator
+/// rights only if they are needed, and blocks until the UAC prompt is answered.
+pub fn apply(hosts: &Path, list: Option<&List>) -> Result<(), Error> {
+    match apply_here(hosts, list) {
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
-            Ok(apply_elevated(hosts, on)?)
+            apply_elevated(hosts, list)
         }
         result => result,
     }
 }
 
 /// Changes the block with the rights this process already has.
-pub fn apply_here(hosts: &Path, on: bool) -> Result<(), Error> {
-    blitz_adblocker::apply(hosts, on)?;
+pub fn apply_here(hosts: &Path, list: Option<&List>) -> Result<(), Error> {
+    blitz_adblocker::apply(hosts, list)?;
     flush_dns();
     Ok(())
 }
 
-fn apply_elevated(hosts: &Path, on: bool) -> io::Result<()> {
-    let mut args = OsString::from(if on { "enable" } else { "disable" });
+fn apply_elevated(hosts: &Path, list: Option<&List>) -> Result<(), Error> {
+    let mut args = OsString::from(if list.is_some() { "enable" } else { "disable" });
+    // The administrator copy downloads the list itself. Handing it a file would let
+    // any program on the PC change what gets blocked.
+    if list.is_some_and(|list| *list != List::embedded()) {
+        args.push(" --latest");
+    }
     args.push(" --elevated --hosts \"");
     args.push(std::path::absolute(hosts)?);
     args.push("\"");
@@ -68,7 +98,7 @@ fn apply_elevated(hosts: &Path, on: bool) -> io::Result<()> {
         info.lpParameters = args.as_ptr();
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error().into());
         }
         let mut code = u32::MAX;
         WaitForSingleObject(info.hProcess, INFINITE);
@@ -78,8 +108,9 @@ fn apply_elevated(hosts: &Path, on: bool) -> io::Result<()> {
     };
     match code {
         0 => Ok(()),
-        1.. => Err(io::Error::from_raw_os_error(code)),
-        _ => Err(io::Error::other("The administrator step failed.")),
+        DOWNLOAD_FAILED => Err(Error::Download),
+        1.. => Err(io::Error::from_raw_os_error(code).into()),
+        _ => Err(io::Error::other("The administrator step failed.").into()),
     }
 }
 

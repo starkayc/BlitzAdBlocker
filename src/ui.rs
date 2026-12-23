@@ -1,7 +1,6 @@
 //! The window.
 
 use std::{
-    collections::HashSet,
     f32::consts::TAU,
     path::PathBuf,
     sync::mpsc::{Receiver, TryRecvError, channel},
@@ -9,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blitz_adblocker::{Error, State, blocked, domains};
+use blitz_adblocker::{Error, List, Section, State, section};
 use eframe::egui::{
     self, Align, CentralPanel, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Frame, IconData, Id, Layout, Margin, Rect, Response, RichText, Role, ScrollArea, Sense, Shape,
@@ -27,6 +26,8 @@ const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF5);
 const MUTED: Color32 = Color32::from_rgb(0xB3, 0xBA, 0xC2);
 const GREEN: Color32 = Color32::from_rgb(0x2F, 0xD9, 0x5B);
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x20);
+/// A hairline on a card.
+const LINE: Color32 = Color32::from_rgb(0x33, 0x37, 0x3D);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x7B, 0x6E);
 
 const RECHECK: Duration = Duration::from_secs(2);
@@ -60,12 +61,10 @@ pub fn run(hosts: PathBuf) -> eframe::Result {
                 let rgb = |color: Color32| [color.r(), color.g(), color.b()];
                 system::blend_title_bar(window.hwnd.get() as _, rgb(WINDOW), rgb(MUTED));
             }
-            Ok(Box::new(App::new(hosts)))
+            Ok(Box::new(App::new(hosts, &context.egui_ctx)))
         }),
     )
 }
-
-type Blocked = Option<HashSet<String>>;
 
 /// A change in progress. It waits on a UAC prompt, so it runs on a thread.
 struct Job {
@@ -75,23 +74,36 @@ struct Job {
 
 struct App {
     hosts: PathBuf,
-    blocked: Result<Blocked, Error>,
+    list: List,
+    /// The download of a newer list, started when the window opens.
+    download: Receiver<Result<List, Error>>,
+    section: Result<Option<Section>, Error>,
     checked: Instant,
     job: Option<Job>,
     /// What was blocked before the last change, and when it changed.
-    before: Blocked,
+    before: Option<Section>,
     changed: Option<Instant>,
     /// Kept after it is dismissed, so the text is still there while it slides shut.
     failure: String,
     failed: bool,
+    /// What an update changes. Kept for the same reason.
+    news: String,
     filter: String,
     animate: bool,
 }
 
 impl App {
-    fn new(hosts: PathBuf) -> Self {
+    fn new(hosts: PathBuf, context: &egui::Context) -> Self {
+        let (sender, download) = channel();
+        let context = context.clone();
+        thread::spawn(move || {
+            let _ = sender.send(system::download_list());
+            context.request_repaint();
+        });
         Self {
-            blocked: blocked(&hosts),
+            list: List::embedded(),
+            download,
+            section: section(&hosts),
             hosts,
             checked: Instant::now(),
             job: None,
@@ -99,19 +111,20 @@ impl App {
             changed: None,
             failure: String::new(),
             failed: false,
+            news: String::new(),
             filter: String::new(),
             animate: system::animations_enabled(),
         }
     }
 
     fn refresh(&mut self) {
-        let now = blocked(&self.hosts);
-        let same = match (&now, &self.blocked) {
+        let now = section(&self.hosts);
+        let same = match (&now, &self.section) {
             (Ok(now), Ok(old)) => now == old,
             (Err(_), Err(_)) => true,
             _ => false,
         };
-        let old = std::mem::replace(&mut self.blocked, now);
+        let old = std::mem::replace(&mut self.section, now);
         if !same {
             self.before = old.unwrap_or_default();
             self.changed = Some(Instant::now());
@@ -123,10 +136,11 @@ impl App {
     fn start(&mut self, on: bool, context: &egui::Context) {
         let (sender, done) = channel();
         let (hosts, context) = (self.hosts.clone(), context.clone());
+        let list = on.then(|| self.list.clone());
         self.failed = false;
         self.job = Some(Job { on, done });
         thread::spawn(move || {
-            let _ = sender.send(system::apply(&hosts, on));
+            let _ = sender.send(system::apply(&hosts, list.as_ref()));
             context.request_repaint();
         });
     }
@@ -137,6 +151,12 @@ impl App {
     }
 
     fn poll(&mut self) {
+        // Without a connection the list we have still works, so a failure is silent.
+        if let Ok(Ok(list)) = self.download.try_recv()
+            && list.version >= self.list.version
+        {
+            self.list = list;
+        }
         let result = match &self.job {
             Some(job) => job.done.try_recv(),
             None => {
@@ -175,9 +195,10 @@ impl App {
 
     /// The card with the switch.
     fn status(&mut self, ui: &mut Ui) {
-        let state = self.blocked.as_ref().map(|now| State::of(now.as_ref()));
+        let section = self.section.as_ref();
+        let state = section.map(|section| State::of(section.as_ref(), &self.list));
         let (color, title, detail) = match &state {
-            Ok(State::On { count }) => (
+            Ok(State::On { count } | State::Outdated { count, .. }) => (
                 TEXT,
                 "Ads are blocked",
                 format!("{count} ad hosts are blocked. Restart Blitz if ads are still showing."),
@@ -187,18 +208,13 @@ impl App {
                 "Ads are not blocked",
                 "Turn on blocking to stop Blitz from loading ads.".into(),
             ),
-            Ok(State::Outdated { missing, extra }) => (
-                TEXT,
-                "Your blocklist is out of date",
-                match extra {
-                    0 => format!("Updating adds {missing} hosts."),
-                    _ => format!("Updating adds {missing} hosts and removes {extra}."),
-                },
-            ),
             Err(error) => (AMBER, "Can't read the block status", error.to_string()),
         };
         let readable = state.is_ok();
         let outdated = matches!(state, Ok(State::Outdated { .. }));
+        if let Ok(State::Outdated { missing, extra, .. }) = state {
+            self.news = news(missing, extra);
+        }
         let is_on = readable && !matches!(state, Ok(State::Off));
         let fade = self.progress(ui, 0.0);
         let mut request = None;
@@ -229,8 +245,7 @@ impl App {
                 }
             });
             self.reveal(ui, "update", outdated, |ui, app| {
-                ui.add_space(12.0);
-                if app.update_button(ui).clicked() {
+                if app.update_row(ui).clicked() {
                     request = Some(true);
                 }
             });
@@ -329,12 +344,32 @@ impl App {
         }
     }
 
+    /// A quiet line at the bottom of the card, with one small button.
+    fn update_row(&self, ui: &mut Ui) -> Response {
+        ui.add_space(14.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, LINE);
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new("New blocklist")
+                        .font(semibold(14.0))
+                        .color(TEXT),
+                );
+                ui.label(&self.news);
+            });
+            ui.add_space(ui.available_width() - PILL.x);
+            self.update_button(ui)
+        })
+        .inner
+    }
+
     fn update_button(&self, ui: &mut Ui) -> Response {
-        let size = vec2(ui.available_width(), 38.0);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, response) = ui.allocate_exact_size(PILL, Sense::click());
         let enabled = self.job.is_none() && ui.is_enabled();
-        let label = "Update blocklist";
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Update blocklist"));
         let animate = |part: &str, value| {
             let (id, seconds) = (response.id.with(part), self.seconds(HOVER));
             ui.ctx().animate_bool_with_time(id, value, seconds)
@@ -343,19 +378,23 @@ impl App {
         let press = animate("press", response.is_pointer_button_down_on() && enabled);
         let ready = animate("ready", enabled);
         let fill = GREEN
-            .lerp_to_gamma(Color32::WHITE, 0.18 * hover)
-            .lerp_to_gamma(Color32::BLACK, 0.2 * press)
-            .gamma_multiply(0.5 + 0.5 * ready);
-        ui.painter().rect_filled(rect, 10.0, fill);
-        focus_ring(ui, &response, rect, 10.0);
+            .gamma_multiply(0.16 + 0.12 * hover - 0.06 * press)
+            .gamma_multiply(0.4 + 0.6 * ready);
+        let radius = rect.height() / 2.0;
+        ui.painter().rect_filled(rect, radius, fill);
+        focus_ring(ui, &response, rect, radius);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            label,
+            "Update",
             semibold(14.0),
-            Color32::BLACK,
+            GREEN.gamma_multiply(0.5 + 0.5 * ready),
         );
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response
+        }
     }
 
     fn search(&mut self, ui: &mut Ui) {
@@ -397,14 +436,18 @@ impl App {
         self.search(ui);
         ui.add_space(8.0);
         let filter = self.filter.trim().to_lowercase();
-        let hosts: Vec<_> = domains().filter(|host| host.contains(&filter)).collect();
+        let hosts = self.list.hosts.iter();
+        let hosts: Vec<_> = hosts.filter(|host| host.contains(&filter)).collect();
         if hosts.is_empty() {
             ui.centered_and_justified(|ui| ui.label("No blocked host matches."));
             return;
         }
         let nothing = None;
-        let now = self.blocked.as_ref().unwrap_or(&nothing);
-        let holds = |set: &Blocked, host| set.as_ref().is_some_and(|set| set.contains(host));
+        let now = self.section.as_ref().unwrap_or(&nothing);
+        let level = |section: &Option<Section>, host: &str| {
+            let blocked = section.as_ref().is_some_and(|s| s.hosts.contains(host));
+            if blocked { 1.0 } else { 0.0 }
+        };
         ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::vertical()
             .auto_shrink(false)
@@ -413,9 +456,8 @@ impl App {
                     let size = vec2(ui.available_width(), ROW);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     let dot = pos2(rect.left() + 18.0, rect.center().y);
-                    let level = |set| if holds(set, *host) { 1.0 } else { 0.0 };
                     let wave = self.progress(ui, line as f32 * WAVE_STEP);
-                    let lit = egui::lerp(level(&self.before)..=level(now), wave);
+                    let lit = egui::lerp(level(&self.before, host)..=level(now, host), wave);
                     let painter = ui.painter();
                     painter.circle_stroke(dot, 3.5, Stroke::new(1.5, TRACK));
                     painter.circle_filled(dot, 4.25 * lit, GREEN);
@@ -484,6 +526,16 @@ impl eframe::App for App {
 }
 
 const SWITCH: Vec2 = vec2(62.0, 36.0);
+const PILL: Vec2 = vec2(84.0, 34.0);
+
+fn news(missing: usize, extra: usize) -> String {
+    let hosts = |count| if count == 1 { "host" } else { "hosts" };
+    match (missing, extra) {
+        (missing, 0) => format!("Adds {missing} {}", hosts(missing)),
+        (0, extra) => format!("Removes {extra} {}", hosts(extra)),
+        _ => format!("Adds {missing} {}, removes {extra}", hosts(missing)),
+    }
+}
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let frame = Frame::new().fill(CARD).corner_radius(14).inner_margin(18);

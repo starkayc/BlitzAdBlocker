@@ -1,9 +1,24 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use crate::{Error, State, apply, domains, state};
+use crate::{Error, List, Section, State, section};
 
 const BEGIN: &str = "# BEGIN BLITZADBLOCK";
 const END: &str = "# END BLITZADBLOCK";
+
+fn state(path: &Path) -> Result<State, Error> {
+    Ok(State::of(section(path)?.as_ref(), &List::embedded()))
+}
+
+fn apply(path: &Path, on: bool) -> Result<(), Error> {
+    crate::apply(path, on.then(List::embedded).as_ref())
+}
+
+fn count() -> usize {
+    List::embedded().hosts.len()
+}
 
 /// A hosts file in its own temporary folder.
 struct Hosts(PathBuf);
@@ -39,10 +54,7 @@ impl Drop for Hosts {
 }
 
 fn is_on(hosts: &Hosts) -> bool {
-    state(&hosts.path()).unwrap()
-        == State::On {
-            count: domains().count(),
-        }
+    state(&hosts.path()).unwrap() == State::On { count: count() }
 }
 
 #[test]
@@ -92,7 +104,8 @@ fn an_older_section_is_outdated_and_can_be_updated() {
     );
     let hosts = Hosts::new("v1", old);
     let expected = State::Outdated {
-        missing: domains().count() - 1,
+        count: 2,
+        missing: count() - 1,
         extra: 1,
     };
     assert_eq!(state(&hosts.path()).unwrap(), expected);
@@ -188,29 +201,73 @@ fn a_read_only_file_is_changed_and_stays_read_only() {
     let _ = readonly;
 }
 
+fn list(version: &str, hosts: &[&str]) -> List {
+    let text = format!("# Updated: {version}\n{}\n", hosts.join("\n"));
+    List::parse(&text).unwrap()
+}
+
 #[test]
-fn the_list_is_valid() {
-    let mut seen = std::collections::HashSet::new();
-    for host in domains() {
-        assert!(seen.insert(host), "{host} is listed twice");
-        let valid = |label: &str| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        };
-        assert!(
-            host.contains('.') && host.split('.').all(valid),
-            "{host} is not a host name"
-        );
-        for own in ["blitz.gg", "blitzapp.gg", "iesdev.com"] {
-            assert!(
-                host != own && !host.ends_with(&format!(".{own}")),
-                "{host} belongs to Blitz"
-            );
-        }
+fn a_newer_list_is_offered_and_never_replaced_by_an_older_one() {
+    let hosts = Hosts::new("versions", "127.0.0.1 localhost\r\n");
+    let old = list("2026-01-01", &["a.example"]);
+    let new = list("2026-02-01", &["a.example", "b.example"]);
+    let state = |list| State::of(section(&hosts.path()).unwrap().as_ref(), list);
+
+    crate::apply(&hosts.path(), Some(&old)).unwrap();
+    let outdated = State::Outdated {
+        count: 1,
+        missing: 1,
+        extra: 0,
+    };
+    assert_eq!(state(&new), outdated);
+
+    crate::apply(&hosts.path(), Some(&new)).unwrap();
+    assert_eq!(state(&new), State::On { count: 2 });
+    assert_eq!(state(&old), State::On { count: 2 });
+    let before = hosts.read();
+    crate::apply(&hosts.path(), Some(&old)).unwrap();
+    assert_eq!(hosts.read(), before);
+}
+
+#[test]
+fn a_new_date_alone_is_not_an_update() {
+    let section = Section {
+        version: "2026-01-01".into(),
+        hosts: ["a.example".to_owned()].into(),
+    };
+    let same = list("2026-02-01", &["a.example"]);
+    assert_eq!(State::of(Some(&section), &same), State::On { count: 1 });
+}
+
+#[test]
+fn bad_downloads_are_rejected() {
+    let parse = |hosts: &str| List::parse(&format!("# Updated: 2026-01-01\n{hosts}\n"));
+    assert!(parse("a.example").is_some());
+    for bad in [
+        "",
+        "<html>",
+        "404: Not Found",
+        "localhost",
+        "1.2.3.4 bank.example",
+        "a.example b.example",
+        "UPPER.example",
+        "a.example\na.example",
+        "-a.example",
+        "a..example",
+        "blitz.gg",
+        "utils.iesdev.com",
+    ] {
+        assert!(parse(bad).is_none(), "{bad}");
     }
-    assert!(seen.len() > 100);
+    assert!(List::parse("a.example").is_none(), "no date");
+    assert!(
+        List::parse("# Updated: soon\na.example").is_none(),
+        "bad date"
+    );
+    assert!(parse("notblitz.gg").is_some());
+}
+
+#[test]
+fn the_embedded_list_is_valid() {
+    assert!(count() > 100);
 }

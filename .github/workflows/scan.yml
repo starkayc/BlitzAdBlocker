@@ -1,0 +1,22 @@
+name: scan
+
+# Looks for hosts in Blitz's web code that nobody has reviewed. A new one could be
+# a new ad loader, so the run fails and GitHub sends an email. Add the host to
+# domains.txt if it is an ad, or to scripts/known-hosts.txt if it is not.
+
+on:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan
+        run: python3 scripts/scan.py

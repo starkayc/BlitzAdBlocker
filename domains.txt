@@ -1,6 +1,10 @@
 # Ad hosts used by Blitz, one per line. This is the only copy of the list: the app
 # embeds it and scripts/adguard.py turns it into an AdGuard filter.
 #
+# The app also downloads this file from the master branch when it opens, so a
+# change here reaches everyone without a release. Set the date when you change it.
+# Updated: 2026-12-23
+#
 # A hosts file has no wildcards, so every subdomain needs its own line.
 # Keep hosts out of here that other sites need to work (consent tools, video
 # players, CDNs, shops). The block applies to the whole PC.

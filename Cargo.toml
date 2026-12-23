@@ -1,6 +1,6 @@
 [package]
 name = "blitz-adblocker"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Blocks the ad networks used by the Blitz app through the Windows hosts file"
 publish = false

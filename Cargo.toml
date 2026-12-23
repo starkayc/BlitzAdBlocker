@@ -1,0 +1,44 @@
+[package]
+name = "blitz-adblocker"
+version = "1.0.0"
+edition = "2024"
+description = "Blocks the ad networks used by the Blitz app through the Windows hosts file"
+publish = false
+
+[lib]
+name = "blitz_adblocker"
+
+[[bin]]
+name = "blitz-adblocker"
+path = "src/main.rs"
+test = false
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wgpu_no_default_features",
+] }
+# DirectX 12 only. The OpenGL renderer can leave the window blank.
+wgpu = { version = "30", default-features = false, features = ["dx12", "std", "wgsl"] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
